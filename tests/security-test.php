@@ -157,6 +157,34 @@ check('checkWebhookExists nothing stored -> false', APIWebhook::checkWebhookExis
 check('checkWebhookExists API error throws', throws(function () use ($stored) { APIWebhook::checkWebhookExists('https://app.coinsnap.io', 'k', 's', $stored, new FakeHttp(new Response(502, '', []))); }, CSException::class));
 check('checkWebhookExists network error throws', throws(function () use ($stored) { APIWebhook::checkWebhookExists('https://app.coinsnap.io', 'k', 's', $stored, new FakeHttp(new ConnectException('timeout', 28))); }, ConnectException::class));
 
+/* ---------- Webhook::getWebhooks: a Coinsnap store without webhooks ---------- */
+// Coinsnap answers 400 {"message":"No webhooks found."} for a store without webhooks, not 200 [].
+check('getWebhooks 200 list', count($wh(new Response(200, json_encode([['id' => '1', 'url' => 'https://shop.example/webhook', 'events' => ['New']]]), []))->getWebhooks('s')) === 1);
+check('getWebhooks 200 [] -> empty', $wh(new Response(200, '[]', []))->getWebhooks('s') === []);
+check('getWebhooks 400 "No webhooks found." -> empty', !throws(function () use ($wh) { $wh(new Response(400, '{"message":"No webhooks found."}', []))->getWebhooks('s'); }) && $wh(new Response(400, '{"message":"No webhooks found."}', []))->getWebhooks('s') === []);
+foreach ([[400, '{"message":"Store ID is required."}'], [400, ''], [401, '{"message":"Unauthorized"}'], [403, '{"message":"Forbidden"}'], [404, ''], [429, '{"message":"Too many requests"}'], [500, '{"error":"x"}']] as [$status, $answerBody]) {
+    check("getWebhooks $status $answerBody throws", throws(function () use ($wh, $status, $answerBody) { $wh(new Response($status, $answerBody, []))->getWebhooks('s'); }, RequestException::class));
+}
+check('getWebhooks network error throws', throws(function () use ($wh) { $wh(new ConnectException('timeout', 28))->getWebhooks('s'); }, ConnectException::class));
+
+/* ---------- Invoice::checkPaymentData: Coinsnap needs no exchange rates ---------- */
+foreach (['down' => new ConnectException('timeout', 28), '429' => new Response(429, '{}', []), 'not JSON' => new Response(200, '<html>', [])] as $name => $answer) {
+    $h = new FakeHttp($answer);
+    $client = new Invoice('https://app.coinsnap.io', 'k', $h);
+    $r = throws(function () use ($client, &$res) { $res = $client->checkPaymentData(10.0, 'EUR'); }) ? null : $res;
+    check("rates $name: Coinsnap amount accepted", is_array($r) && $r['result'] === true);
+    check("rates $name: Coinsnap makes no rates request", $h->requests === []);
+    $r = throws(function () use ($client, &$res) { $res = $client->checkPaymentData(10.0, 'EUR', 'lightning'); }) ? null : $res;
+    check("rates $name: BTCPay gets an error result, nothing thrown", is_array($r) && $r['result'] === false && $r['error'] === 'ratesLoadingError');
+    check("rates $name: BTCPay asks once", count($h->requests) === 1);
+}
+$client = new Invoice('https://app.coinsnap.io', 'k', new FakeHttp(new ConnectException('timeout', 28)));
+check('Coinsnap amount under the minimum still refused', $client->checkPaymentData(0.001, 'EUR')['error'] === 'amountError');
+check('Coinsnap unsupported currency still refused', $client->checkPaymentData(10.0, 'XYZ')['error'] === 'currencyError');
+$h = new FakeHttp(new Response(200, json_encode(['rates' => ['btc' => ['value' => 1], 'eur' => ['value' => 90000]]]), []));
+$r = (new Invoice('https://btcpay.example', 'k', $h))->checkPaymentData(10.0, 'EUR', 'lightning');
+check('BTCPay with rates: accepted with a rate', $r['result'] === true && isset($r['rate']));
+
 /* ---------- BTCPayApiAuthorization ---------- */
 $store = 'Store123';
 $good = [
